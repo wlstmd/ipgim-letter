@@ -1,0 +1,9 @@
+.git
+.github
+.next
+node_modules
+backup
+.env*
+*.tsbuildinfo
+Dockerfile
+README.md

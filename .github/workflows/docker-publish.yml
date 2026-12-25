@@ -1,0 +1,94 @@
+name: Build and publish image
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-publish
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/wlstmd/ipgim-letter
+  # 저장소 변수(Settings > Variables)에 실제 도메인을 넣으면 미리보기 이미지 주소에 쓰입니다.
+  SITE_URL: ${{ vars.NEXT_PUBLIC_SITE_URL || 'http://localhost:3000' }}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build amd64
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: app:amd64
+          build-args: NEXT_PUBLIC_SITE_URL=${{ env.SITE_URL }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build arm64
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/arm64
+          load: true
+          tags: app:arm64
+          build-args: NEXT_PUBLIC_SITE_URL=${{ env.SITE_URL }}
+          cache-from: type=gha
+
+      - name: Check that both containers serve the site
+        run: |
+          check() {
+            local url=http://localhost:$2
+            docker run -d --name "$1" --platform "linux/$1" --read-only --tmpfs /tmp --cap-drop ALL -p "$2:3000" "app:$1"
+            curl -fsS --retry 60 --retry-delay 1 --retry-all-errors -o home.html "$url/"
+            grep -q '입김 편지' home.html
+            grep -qF "$SITE_URL/opengraph-image" home.html
+            curl -fsS -o /dev/null "$url/w"
+            local paths
+            paths=$(grep -oE '/_next/static/[^"\\ ]+\.(js|css)' home.html | sort -u)
+            paths="$paths $(grep -oE '/opengraph-image[^"\\ ]*' home.html | head -1)"
+            for path in $paths; do
+              curl -fsS -o /dev/null "$url$path"
+              echo "$1 ok $path"
+            done
+          }
+          trap 'docker logs amd64; docker logs arm64' EXIT
+          check amd64 3001
+          check arm64 3002
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          build-args: NEXT_PUBLIC_SITE_URL=${{ env.SITE_URL }}
+          cache-from: type=gha

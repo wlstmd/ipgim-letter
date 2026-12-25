@@ -13,4 +13,4 @@ npm run dev
 - `lib/glass.ts` 유리, 김, 물방울, 눈 (WebGL2)
 - `lib/scene.ts` 창밖 풍경과 성에
 
-배포 주소가 Vercel 기본값이 아니면 링크 미리보기 이미지를 위해 `NEXT_PUBLIC_SITE_URL`을 넣어주세요.
+`main`에 푸시하면 GitHub Actions가 `ghcr.io/wlstmd/ipgim-letter` 이미지를 빌드해 올립니다(포트 3000). 링크 미리보기 이미지를 위해 저장소 변수 `NEXT_PUBLIC_SITE_URL`에 실제 주소를 넣고 다시 빌드해 주세요.
