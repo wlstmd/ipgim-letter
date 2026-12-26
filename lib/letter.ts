@@ -1,3 +1,5 @@
+import { drawCurve, fitCurve } from "./curve";
+
 /** 편지 = 획의 모음. 서버 없이 URL 해시에 통째로 담는다. */
 export type Point = { x: number; y: number };
 export type View = "dusk" | "night" | "dawn";
@@ -9,109 +11,172 @@ export const VIEWS: { id: View; label: string }[] = [
 
 export type Letter = {
   view: View;
-  /** 좌표·붓 굵기 단위는 보낸 화면의 긴 변을 1600으로 나눈 값 */
+  /** 좌표와 같은 단위. 그릴 때 화면에 맞춰 함께 늘린다 */
   brush: number;
   strokes: Point[][];
   width: number;
   height: number;
 };
 
-const VERSION = 1;
-const UNITS = 1600;
+/** 붓 굵기를 이만큼으로 나눈 칸에 좌표를 맞춘다. */
+const GRID = 8;
+/** 원래 획에서 벗어나도 되는 정도(칸) */
+const TOLERANCE = 0.8;
+const MAX_SPAN = 4096;
 /** 메신저에서 링크가 잘리지 않는 선 */
-export const MAX_CODE_LENGTH = 4000;
+export const MAX_CODE_LENGTH = 2000;
 
-function simplify(pts: Point[], tol: number): Point[] {
-  if (pts.length < 3) return pts;
-  const keep = new Uint8Array(pts.length);
-  keep[0] = keep[pts.length - 1] = 1;
-  const stack: [number, number][] = [[0, pts.length - 1]];
-  while (stack.length) {
-    const [a, b] = stack.pop()!;
-    const dx = pts[b].x - pts[a].x;
-    const dy = pts[b].y - pts[a].y;
-    const len2 = dx * dx + dy * dy;
-    let worst = tol;
-    let at = -1;
-    for (let i = a + 1; i < b; i++) {
-      const px = pts[i].x - pts[a].x;
-      const py = pts[i].y - pts[a].y;
-      const t = len2 ? Math.max(0, Math.min(1, (px * dx + py * dy) / len2)) : 0;
-      const d = Math.hypot(px - t * dx, py - t * dy);
-      if (d > worst) {
-        worst = d;
-        at = i;
-      }
-    }
-    if (at > 0) {
-      keep[at] = 1;
-      stack.push([a, at], [at, b]);
-    }
+const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+const zigzag = (n: number) => (n < 0 ? -n * 2 - 1 : n * 2);
+/** 지수 골롬 부호: 작은 수일수록 짧다. k는 흔한 크기 */
+const cost = (n: number, k: number) => 2 * (31 - Math.clz32(n + (1 << k))) - k + 1;
+const bestK = (all: number[]) => {
+  let best = 0;
+  let least = Infinity;
+  for (let k = 0; k < 8; k++) {
+    const c = all.reduce((sum, n) => sum + cost(n, k), 0);
+    if (c < least) [best, least] = [k, c];
   }
-  return pts.filter((_, i) => keep[i]);
-}
+  return best;
+};
+const checksum = (digits: number[]) => digits.reduce((h, d) => (h * 37 + d + 1) % 61, 7);
 
-export function encodeLetter(
-  strokes: Point[][],
-  brush: number,
-  screen: { w: number; h: number },
-  view: View,
-): string {
-  const k = UNITS / Math.max(screen.w, screen.h);
-  let minX = Infinity;
-  let minY = Infinity;
-  for (const s of strokes)
-    for (const p of s) {
-      minX = Math.min(minX, p.x);
-      minY = Math.min(minY, p.y);
-    }
+/**
+ * 첫 글자 = 1 + 풍경(2비트) + 획 좌표 k(3비트), 끝 글자 = 검사값.
+ * 그 사이는 이동 k, 획 수, 획마다 [앞 획에서 옮겨온 거리, 마디 수, 마디 간격].
+ */
+export function encodeLetter(strokes: Point[][], brush: number, view: View): string {
+  const k = GRID / brush;
+  const fitted = strokes.map((s) => fitCurve(s.map((p) => ({ x: p.x * k, y: p.y * k })), TOLERANCE));
 
-  const bytes: number[] = [
-    VERSION,
-    VIEWS.findIndex((v) => v.id === view),
-    Math.max(1, Math.min(255, Math.round(brush * k * 4))),
-  ];
-  const uint = (n: number) => {
-    while (n > 127) {
-      bytes.push((n & 127) | 128);
-      n >>>= 7;
-    }
-    bytes.push(n);
+  const moves: number[] = [];
+  const steps: number[] = [];
+  let at = fitted[0][0];
+  for (const s of fitted)
+    s.forEach((p, i) => {
+      if (p !== fitted[0][0]) (i ? steps : moves).push(zigzag(p.x - at.x), zigzag(p.y - at.y));
+      at = p;
+    });
+  const kMove = bestK(moves);
+  const kStep = bestK(steps);
+
+  const bits: number[] = [];
+  const raw = (n: number, size: number) => {
+    for (let i = size - 1; i >= 0; i--) bits.push((n >> i) & 1);
   };
-  const sint = (n: number) => uint(n < 0 ? -n * 2 - 1 : n * 2);
+  const put = (n: number, order: number) => {
+    const v = n + (1 << order);
+    const size = 32 - Math.clz32(v);
+    raw(0, size - order - 1);
+    raw(v, size);
+  };
+  raw(1, 1);
+  raw(VIEWS.findIndex((v) => v.id === view), 2);
+  raw(kStep, 3);
+  raw(kMove, 3);
+  put(fitted.length - 1, 3);
+  let m = 0;
+  let n = 0;
+  fitted.forEach((s, i) => {
+    if (i) for (let j = 0; j < 2; j++) put(moves[m++], kMove);
+    put(s.length - 1, 1);
+    for (let j = 2; j < s.length * 2; j++) put(steps[n++], kStep);
+  });
 
-  let cx = 0;
-  let cy = 0;
-  for (const s of strokes) {
-    const pts = simplify(
-      s.map((p) => ({ x: (p.x - minX) * k, y: (p.y - minY) * k })),
-      0.9,
-    );
-    uint(pts.length);
-    for (const p of pts) {
-      const x = Math.round(p.x);
-      const y = Math.round(p.y);
-      sint(x - cx);
-      sint(y - cy);
-      cx = x;
-      cy = y;
-    }
+  const digits: number[] = [];
+  for (let i = 0; i < bits.length; i += 6) {
+    let d = 0;
+    for (let j = 0; j < 6; j++) d = d * 2 + (bits[i + j] ?? 0);
+    digits.push(d);
   }
-
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return [...digits, checksum(digits)].map((d) => ALPHABET[d]).join("");
 }
 
 /** 잘리거나 깨진 링크면 null */
 export function decodeLetter(code: string): Letter | null {
+  // 옛 링크는 버전 바이트 1로 시작해서 늘 "AQ"로 열린다
+  if (code.startsWith("AQ")) return decodeV1(code);
+  const digits = Array.from(code, (c) => ALPHABET.indexOf(c));
+  const sum = digits.pop();
+  if (digits.length < 2 || digits.includes(-1) || digits[0] < 32 || checksum(digits) !== sum) return null;
+
+  let i = 0;
+  const raw = (size: number) => {
+    let n = 0;
+    while (size--) {
+      if (i >= digits.length * 6) throw new Error("truncated");
+      n = n * 2 + ((digits[Math.floor(i / 6)] >> (5 - (i % 6))) & 1);
+      i++;
+    }
+    return n;
+  };
+  const uint = (order: number) => {
+    let size = order;
+    while (!raw(1)) if (++size > 16) throw new Error("overflow");
+    return (1 << size) + raw(size) - (1 << order);
+  };
+  const sint = (order: number) => {
+    const n = uint(order);
+    return n & 1 ? -(n + 1) / 2 : n / 2;
+  };
+
+  try {
+    raw(1);
+    const view = VIEWS[raw(2)]?.id;
+    const kStep = raw(3);
+    const kMove = raw(3);
+    if (!view) return null;
+    const count = uint(3) + 1;
+    const strokes: Point[][] = [];
+    let x = 0;
+    let y = 0;
+    for (let s = 0; s < count; s++) {
+      if (s) {
+        x += sint(kMove);
+        y += sint(kMove);
+      }
+      const knots = [{ x, y }];
+      for (let n = uint(1); n > 0; n--) {
+        x += sint(kStep);
+        y += sint(kStep);
+        knots.push({ x, y });
+      }
+      strokes.push(drawCurve(knots));
+    }
+    if (digits.length * 6 - i >= 6) return null;
+
+    let [minX, minY, maxX, maxY] = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const s of strokes)
+      for (const p of s) {
+        minX = Math.min(minX, p.x);
+        minY = Math.min(minY, p.y);
+        maxX = Math.max(maxX, p.x);
+        maxY = Math.max(maxY, p.y);
+      }
+    if (maxX - minX > MAX_SPAN || maxY - minY > MAX_SPAN) return null;
+    return {
+      view,
+      brush: GRID,
+      strokes: strokes.map((s) => s.map((p) => ({ x: p.x - minX, y: p.y - minY }))),
+      width: maxX - minX,
+      height: maxY - minY,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 처음 버전의 링크: 획마다 [점 수, 간격…]을 바이트로 적었다. */
+const V1_UNITS = 1600;
+function decodeV1(code: string): Letter | null {
   let bin: string;
   try {
     bin = atob(code.replace(/-/g, "+").replace(/_/g, "/"));
   } catch {
     return null;
   }
-  if (bin.length < 6 || bin.charCodeAt(0) !== VERSION) return null;
+  if (bin.length < 6 || bin.charCodeAt(0) !== 1) return null;
   const view = VIEWS[bin.charCodeAt(1)]?.id;
   const brush = bin.charCodeAt(2) / 4;
   if (!view || !brush) return null;
@@ -145,7 +210,7 @@ export function decodeLetter(code: string): Letter | null {
       for (let n = 0; n < count; n++) {
         x += sint();
         y += sint();
-        if (x < 0 || y < 0 || x > UNITS * 2 || y > UNITS * 2) return null;
+        if (x < 0 || y < 0 || x > V1_UNITS * 2 || y > V1_UNITS * 2) return null;
         width = Math.max(width, x);
         height = Math.max(height, y);
         s.push({ x, y });

@@ -29,7 +29,7 @@ export default function Writer() {
 
   const code = () => {
     const g = glass.current!;
-    return encodeLetter(g.letter, brushFor(g.w, g.h), { w: g.w, h: g.h }, view);
+    return encodeLetter(g.letter, brushFor(g.w, g.h), view);
   };
 
   const down = (e: React.PointerEvent) => {
